@@ -12,9 +12,29 @@ locals {
     }
   }
 
-  # Filtrar colas que tienen redrive_policy configurado (necesitan DLQ)
+  # Los filtros usan el operador condicional (y no && / ||) para proteger el acceso a redrive_policy:
+  # antes de Terraform 1.12 los operadores lógicos no cortocircuitan y fallarían con redrive_policy = null.
+
+  # Colas con redrive_policy SIN destino externo: el módulo crea su propia DLQ
   queues_with_dlq = {
-    for k, v in var.sqs_config : k => v if v.redrive_policy != null
+    for k, v in var.sqs_config : k => v
+    if v.redrive_policy == null ? false : (v.redrive_policy.dead_letter_target_arn == null && v.redrive_policy.dead_letter_target_key == null)
+  }
+
+  # Colas con redrive_policy hacia un destino existente (ARN externo o clave de otra cola del mapa)
+  queues_with_external_redrive = {
+    for k, v in var.sqs_config : k => v
+    if v.redrive_policy == null ? false : (v.redrive_policy.dead_letter_target_arn != null || v.redrive_policy.dead_letter_target_key != null)
+  }
+
+  # Redrive en línea de aws_sqs_queue: solo con la DLQ propia del módulo. null (atributo sin gestionar)
+  # para el resto, en particular para las colas con destino externo, que se gestionan en
+  # aws_sqs_queue_redrive_policy.external (evita la doble gestión del mismo atributo).
+  inline_redrive_policy = {
+    for k, v in var.sqs_config : k => contains(keys(local.queues_with_dlq), k) ? jsonencode({
+      deadLetterTargetArn = aws_sqs_queue.dlq[k].arn
+      maxReceiveCount     = v.redrive_policy.max_receive_count
+    }) : null
   }
 
   # Generar nombres de DLQ
@@ -94,11 +114,9 @@ resource "aws_sqs_queue" "sqs" {
   sqs_managed_sse_enabled = each.value["kms_master_key_id"] == "" ? true : null
   kms_master_key_id       = each.value["kms_master_key_id"] != "" ? each.value["kms_master_key_id"] : null
 
-  # Redrive Policy — redirige mensajes fallidos a la DLQ
-  redrive_policy = each.value.redrive_policy != null ? jsonencode({
-    deadLetterTargetArn = aws_sqs_queue.dlq[each.key].arn
-    maxReceiveCount     = each.value.redrive_policy.max_receive_count
-  }) : null
+  # Redrive Policy — redirige mensajes fallidos a la DLQ creada por el módulo.
+  # Si la cola usa un destino externo, se configura en aws_sqs_queue_redrive_policy.external
+  redrive_policy = local.inline_redrive_policy[each.key]
 
   # Etiquetas - Solo Name y etiquetas adicionales específicas para este recurso
   tags = merge(
@@ -107,6 +125,23 @@ resource "aws_sqs_queue" "sqs" {
     },
     each.value["additional_tags"]
   )
+}
+
+###########################################
+######## Redrive hacia cola existente #####
+###########################################
+
+# Se usa un recurso aparte (y no el atributo en línea) porque una cola del mapa no puede
+# referenciar el ARN de otra instancia de aws_sqs_queue.sqs sin crear un ciclo.
+resource "aws_sqs_queue_redrive_policy" "external" {
+  provider  = aws.project
+  for_each  = local.queues_with_external_redrive
+  queue_url = aws_sqs_queue.sqs[each.key].id
+
+  redrive_policy = jsonencode({
+    deadLetterTargetArn = each.value.redrive_policy.dead_letter_target_arn != null ? each.value.redrive_policy.dead_letter_target_arn : aws_sqs_queue.sqs[each.value.redrive_policy.dead_letter_target_key].arn
+    maxReceiveCount     = each.value.redrive_policy.max_receive_count
+  })
 }
 
 # Configuración de políticas de acceso para las colas SQS
@@ -180,10 +215,11 @@ data "aws_iam_policy_document" "combined" {
 ###########################################
 
 locals {
-  # Filtrar solo las colas que tienen lambda_trigger configurado y habilitado
+  # Filtrar solo las colas que tienen lambda_trigger configurado y habilitado.
+  # enabled = false NO crea el mapping; para crearlo deshabilitado usar paused = true.
   lambda_triggers = {
     for k, v in var.sqs_config : k => v.lambda_trigger
-    if v.lambda_trigger != null && v.lambda_trigger.enabled
+    if v.lambda_trigger == null ? false : v.lambda_trigger.enabled
   }
 }
 
@@ -217,5 +253,6 @@ resource "aws_lambda_event_source_mapping" "sqs_trigger" {
     }
   }
 
-  enabled = true
+  # paused = true mantiene el mapping pero deshabilitado (default false => enabled = true)
+  enabled = !each.value.paused
 }

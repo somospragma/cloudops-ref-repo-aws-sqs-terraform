@@ -57,6 +57,7 @@ El archivo `terraform.tfvars.sample` incluye ejemplos para:
 3. **Configuración de políticas de acceso** para permitir que servicios como Lambda y SNS interactúen con las colas
 4. **Configuración de alarmas** para monitorear la profundidad de las colas y los mensajes en las DLQ
 5. **Lambda trigger** configurado en la cola `orders` con batching, concurrencia limitada y reporte de fallos parciales
+6. **Redrive hacia una cola existente** (`invoices` -> `invoices-failed`, sin DLQ propia del módulo) y **Lambda trigger pausado** (`paused = true`)
 
 ## Personalización
 
